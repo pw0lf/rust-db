@@ -197,7 +197,7 @@ fn prepare_statement(s: &str) -> Result<Statement, PrepareError>{
     }
 }
 
-fn execute_select(stmt: &Statement, table: &mut Table) -> ExecuteResult {
+fn execute_select(_stmt: &Statement, table: &mut Table) -> ExecuteResult {
     for i in 0..table.num_rows {
         let bytes = table.row_slot_ro(i);
         let row = deserialize_row(bytes);
