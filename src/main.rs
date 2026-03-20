@@ -1,5 +1,7 @@
 use std::io::{self, Write};
 use std::mem;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 
 // Constants
 const COLUMN_USERNAME_SIZE: usize = 32;
@@ -39,7 +41,8 @@ enum StatementType {
 enum PrepareError {
     UnrecognizedStatement,
     MissingArguments,
-    TypeError,
+    StringTooLongError,
+    IDError,
 }
 
 enum ExecuteResult {
@@ -60,45 +63,109 @@ struct Row {
     email: String,
 }
 
+struct Pager {
+    file: File,
+    file_length: u64,
+    pages: [Option<Box<[u8; PAGE_SIZE]>>; TABLE_MAX_PAGES], 
+}
+
+impl Pager {
+    fn pager_open(filename: &str) -> io::Result<Self> {
+        let file = File::options().read(true).write(true).open(filename)?;
+        let file_length = file.metadata()?.len();
+        Ok(Pager {
+            file,
+            file_length,
+            pages: std::array::from_fn(|_| None),
+        })
+    }
+}
+
+fn get_page(pager: &mut Pager, page_num: usize) -> &mut [u8; PAGE_SIZE] {
+    if page_num > TABLE_MAX_PAGES {
+        //todo: ErrorMessage
+        panic!("table full: page overflow");
+    }
+
+    if pager.pages[page_num] == None {
+        //Cache Miss
+        let mut page = Box::new([0u8; PAGE_SIZE]);
+        let mut num_pages = pager.file_length/ PAGE_SIZE as u64;
+
+        if (pager.file_length % PAGE_SIZE as u64) > 0 {
+            num_pages += 1;
+        }
+
+        if page_num as u64 <= num_pages {
+            let offset: u64 = (page_num * PAGE_SIZE) as u64;
+            let _ = pager.file.read_at(&mut *page, offset);
+        }
+        pager.pages[page_num] = Some(page);
+    }
+
+    // return page
+    pager.pages[page_num].as_mut().unwrap()
+}
+
+fn pager_flush(pager: &Pager, page_num: usize, page_size: usize) {
+    if pager.pages[page_num] == None {
+        panic!("Tried to flush None page");
+    }
+    let page = pager.pages[page_num].as_ref().unwrap(); 
+    let offset: u64 = (page_num * PAGE_SIZE) as u64;
+    pager.file.write_at(&page[..page_size], offset).expect("flush write failed");
+}
+
 struct Table {
-    num_rows: u32,
-    pages: [Option<Box<[u8; PAGE_SIZE]>>; TABLE_MAX_PAGES],
+    num_rows: u64,
+    pager: Pager
 }
 
 impl Table {
-    fn new() -> Self {
-        Table {
-            num_rows: 0,
-            pages: std::array::from_fn(|_| None),
-        }
+    fn db_open(filename: &str) -> io::Result<Self> {
+        let pager = Pager::pager_open(filename).unwrap();
+        let num_rows: u64 = pager.file_length / ROW_SIZE as u64;
+        Ok(Table{
+            num_rows,
+            pager
+        })
+    }
+
+    fn db_close(&self) {
+        let num_full_pages = (self.num_rows / ROWS_PER_PAGE as u64) as usize;
+        for page_num in 0..num_full_pages {
+            pager_flush(&self.pager,page_num,PAGE_SIZE);
+        };
+
+        let num_additional_rows = (self.num_rows % ROWS_PER_PAGE as u64) as usize;
+        let additional_size = num_additional_rows * ROW_SIZE;
+        if num_additional_rows > 0 {
+            let page_num = num_full_pages;
+            pager_flush(&self.pager,page_num,additional_size);
+        };
     }
 
     fn is_full(&self) -> bool {
         self.num_rows as usize >= TABLE_MAX_ROWS
     }
 
-    fn row_slot(&mut self, row_num: u32) -> &mut [u8] {
+    fn row_slot(&mut self, row_num: u64) -> &mut [u8] {
         let row_num = row_num as usize;
         let page_num = row_num / ROWS_PER_PAGE;
         if page_num >= TABLE_MAX_PAGES {
             panic!("table full: page overflow");
         }
 
-        // lazy allocation
-        if self.pages[page_num].is_none(){
-            self.pages[page_num] = Some(Box::new([0u8; PAGE_SIZE]));
-        }
-
-        let page = self.pages[page_num].as_mut().unwrap();
+        let page = get_page(&mut self.pager, page_num); //TODO: Get Page with get_page using the Pager
         let row_offset = row_num % ROWS_PER_PAGE;
         let byte_offset = row_offset * ROW_SIZE;
         &mut page[byte_offset..byte_offset + ROW_SIZE]
     }
 
-    fn row_slot_ro(&self, row_num: u32) -> &[u8] {
+    fn row_slot_ro(&mut self, row_num: u64) -> &[u8] {
         let row_num = row_num as usize;
         let page_num = row_num / ROWS_PER_PAGE;
-        let page = self.pages[page_num].as_ref().expect("page must exist");
+        let page = get_page(&mut self.pager, page_num); //TODO Get Page with get_page using the Pager
         let row_offset = row_num % ROWS_PER_PAGE;
         let byte_offset = row_offset * ROW_SIZE;
         & page[byte_offset..byte_offset + ROW_SIZE]
@@ -108,12 +175,12 @@ impl Table {
 }
 
 impl Row{
-    fn new(id: u32, username: String, email: String) -> Result<Self,String>{
+    fn new(id: u32, username: String, email: String) -> Result<Self,PrepareError>{
         if username.len() > COLUMN_USERNAME_SIZE {
-            return Err(format!("username too long (max {})", COLUMN_USERNAME_SIZE));
+            return Err(PrepareError::StringTooLongError);
         }
         if email.len() > COLUMN_EMAIL_SIZE {
-            return Err(format!("email too long (max {})", COLUMN_EMAIL_SIZE));
+            return Err(PrepareError::StringTooLongError);
         }
         Ok(Row {id, username, email})
     }
@@ -172,7 +239,7 @@ fn prepare_statement(s: &str) -> Result<Statement, PrepareError>{
 
             let id: u32 = match parts[1].parse() {
                 Ok(v) => v,
-                Err(_) => return Err(PrepareError::TypeError),
+                Err(_) => return Err(PrepareError::IDError),
             };
 
             let username = parts[2].to_string();
@@ -180,7 +247,7 @@ fn prepare_statement(s: &str) -> Result<Statement, PrepareError>{
 
             let row = match Row::new(id,username,email) {
                 Ok(r) => r,
-                Err(_) => return Err(PrepareError::TypeError),
+                Err(e) => return Err(e),
             };
 
             let stmt = Statement {
@@ -231,7 +298,17 @@ fn execute_statement(stmt: &Statement, table: &mut Table) -> ExecuteResult{
 }
 
 fn main() {
-    let mut table = Table::new();
+    let filename = "mydb.db";
+
+    // TODO: Use dp_open instead with the command line argument of the file.
+    
+    let mut table = match Table::db_open(&filename) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("Failed to open databse: {e}");
+            return;
+        }
+    };
 
     loop {
         // Prompt
@@ -245,10 +322,14 @@ fn main() {
             .expect("Failed to read line");
         
         let input = line.trim();
+        if input.len() == 0 {
+            continue;
+        }
         if input.chars().next().unwrap() == '.' { // Meta Commands
             match do_meta_command(&input){
                 Ok(MetaCommandResult::Success) => continue,
                 Ok(MetaCommandResult::Exit) => {
+                    table.db_close();
                     println!("Thanks for using philipp-db!");
                     break;
                 },
@@ -273,10 +354,14 @@ fn main() {
                     println!("Some arguments are Missing: {}", input);
                     continue;
                 },
-                Err(PrepareError::TypeError) => {
-                    println!("The type of some argument is wrong: {}", input);
+                Err(PrepareError::StringTooLongError) => {
+                    println!("Some String is too long: {}", input);
                     continue;
-                },
+                }
+                Err(PrepareError::IDError) => {
+                    println!("This ID is not allowed: {}", input);
+                    continue;
+                }
             }
         } else {
             continue;
